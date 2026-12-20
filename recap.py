@@ -1,5 +1,6 @@
 import psycopg2
 import psycopg2.extras
+from psycopg2 import sql
 import os
 import json
 from dotenv import load_dotenv
@@ -15,9 +16,17 @@ load_dotenv()
 # --- Configuration ---
 DATABASE_URL = os.environ.get('DATABASE_URL')
 API_KEY = os.environ.get('GEMINI_API_KEY')
+GEMINI_MODEL = os.environ.get('GEMINI_MODEL', 'gemini-3.5-flash-lite')
 CLASSIFIED_ITEMS_CACHE = 'items_classified.json'
+# Timestamps are stored as UTC. Days, weeks and years are worked out in local time.
+TIMEZONE = 'Europe/London'
 
 # --- Database Functions ---
+
+def to_local_time(unix_seconds):
+    """Converts a series of unix timestamps to naive local datetimes."""
+    times = pd.to_datetime(unix_seconds, unit="s", utc=True)
+    return times.dt.tz_convert(TIMEZONE).dt.tz_localize(None)
 
 def export_data():
     """Exports data from the database to pandas DataFrames."""
@@ -43,14 +52,14 @@ def export_data():
     conn.close()
     
     # Parse dates
-    tables['items']['added'] = pd.to_datetime(tables['items']['added'], unit="s")
+    tables['items']['added'] = to_local_time(tables['items']['added'])
     tables['users']['created'] = pd.to_datetime(tables['users']['created'], unit="s")
-    tables['consumptions']['time'] = pd.to_datetime(tables['consumptions']['time'], unit="s")
+    tables['consumptions']['time'] = to_local_time(tables['consumptions']['time'])
 
     return tables['items'], tables['users'], tables['consumptions']
 
-def import_recaps_to_db(recaps):
-    """Imports the generated recaps back into the database."""
+def import_recaps_to_db(recaps, year: int):
+    """Imports the generated recaps into the users.recap_<year> column."""
     if not DATABASE_URL:
         raise ValueError("DATABASE_URL environment variable is not set")
 
@@ -63,7 +72,9 @@ def import_recaps_to_db(recaps):
         
         print(f'Updating user {user_id}... ', end='')
         
-        query = "UPDATE users SET recap_2025 = %s WHERE user_id = %s"
+        query = sql.SQL("UPDATE users SET {} = %s WHERE user_id = %s").format(
+            sql.Identifier(f"recap_{year}")
+        )
         cur.execute(query, (recap_data, user_id))
         
         print('Done!')
@@ -74,7 +85,7 @@ def import_recaps_to_db(recaps):
 
     print('\nImport complete!')
 
-def import_global_recap_to_db(recap):
+def import_global_recap_to_db(recap, year: int):
     """Imports the global recap into the database."""
     if not DATABASE_URL:
         raise ValueError("DATABASE_URL environment variable is not set")
@@ -82,7 +93,6 @@ def import_global_recap_to_db(recap):
     conn = psycopg2.connect(DATABASE_URL)
     cur = conn.cursor()
 
-    year = pd.Timestamp.now().year
     recap_data = json.dumps(recap)
 
     print(f'Updating global recap for year {year}... ', end='')
@@ -115,8 +125,17 @@ def load_classified_items_cache():
 
 def save_classified_items_cache(cache_list):
     """Saves the classified items cache to a JSON file."""
-    with open(CLASSIFIED_ITEMS_CACHE, 'w') as f:
+    # Written to a temporary file first, so stopping mid-save can't corrupt the cache
+    temp_path = f"{CLASSIFIED_ITEMS_CACHE}.tmp"
+    with open(temp_path, 'w') as f:
         json.dump(cache_list, f, indent=2)
+    os.replace(temp_path, CLASSIFIED_ITEMS_CACHE)
+
+def get_cached_category(cache_dict, item_id):
+    """Returns an item's cached category, or None if it still needs classifying."""
+    entry = cache_dict.get(str(item_id), {})
+    category = entry.get('category') or entry.get('classification')
+    return None if category == 'error' else category
 
 def classify_items(items_df, cache_list):
     """Classifies items using a generative AI model, with caching."""
@@ -128,10 +147,7 @@ def classify_items(items_df, cache_list):
         for _, item in items_df.iterrows():
             item_id = item['item_id']
             name = item['name']
-            if str(item_id) in cache_dict:
-                classification = cache_dict[str(item_id)].get('category') or cache_dict[str(item_id)].get('classification')
-            else:
-                classification = 'uncategorised'
+            classification = get_cached_category(cache_dict, item_id) or 'uncategorised'
 
             classified_items.append({
                 'item_id': item_id,
@@ -140,22 +156,19 @@ def classify_items(items_df, cache_list):
             })
         return pd.DataFrame(classified_items)
 
-    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-pro:generateContent"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
     headers = {
         "Content-Type": "application/json",
         "x-goog-api-key": API_KEY
     }
 
     classified_items = []
-    newly_classified = False
     for _, item in items_df.iterrows():
         item_id = item['item_id']
         name = item['name']
         
-        if str(item_id) in cache_dict:
-            classification = cache_dict[str(item_id)].get('category') or cache_dict[str(item_id)].get('classification')
-        else:
-            newly_classified = True
+        classification = get_cached_category(cache_dict, item_id)
+        if classification is None:
             print(f"Classifying '{name}'...")
             data = {
                 "contents": [{
@@ -165,19 +178,24 @@ def classify_items(items_df, cache_list):
                 }]
             }
             try:
-                response = requests.post(url, headers=headers, json=data)
+                response = requests.post(url, headers=headers, json=data, timeout=30)
                 response.raise_for_status()
                 response_json = response.json()
                 if "candidates" in response_json and len(response_json["candidates"]) > 0:
                     classification = response_json["candidates"][0]["content"]["parts"][0]["text"].strip()
+                    print(f"Classified {name} as {classification}")
                 else:
                     raise Exception(response_json)
-                time.sleep(1) # Respect API rate limits
+                if not classification:
+                    raise ValueError("empty classification")
+                cache_dict[str(item_id)] = {'item_id': item_id, 'name': name, 'category': classification}
+                # Saved after every item, so progress is kept if the run is stopped
+                save_classified_items_cache(list(cache_dict.values()))
             except Exception as e:
+                # Not cached, so the item is retried on the next run
                 print(f"Error processing {name}: {e}", file=sys.stderr)
-                classification = "error"
-
-            cache_dict[str(item_id)] = {'item_id': item_id, 'name': name, 'category': classification}
+                classification = "uncategorised"
+            time.sleep(4) # Respect API rate limits
 
         classified_items.append({
             'item_id': item_id,
@@ -185,12 +203,15 @@ def classify_items(items_df, cache_list):
             'category': classification
         })
 
-    if newly_classified:
-        save_classified_items_cache(list(cache_dict.values()))
-
     return pd.DataFrame(classified_items)
 
 # --- Analysis Functions (from analysis.py) ---
+
+def filter_year(consumptions, year: int):
+    """
+    return only the consumptions from the given calendar year
+    """
+    return consumptions[consumptions["time"].dt.year == year]
 
 def get_user_consumption_count(user_id: int, consumptions) -> int:
     """
@@ -198,6 +219,16 @@ def get_user_consumption_count(user_id: int, consumptions) -> int:
     """
     user_consumptions = consumptions[consumptions["user_id"] == user_id]
     return len(user_consumptions)
+
+def get_year_difference(count: int, previous_count: int) -> int | None:
+    """
+    return the percentage change in total consumptions from the previous year,
+    as a whole number (50 means 50% more, -50 means 50% fewer),
+    or None if there were none that year to compare with
+    """
+    if previous_count == 0:
+        return None
+    return round((count - previous_count) / previous_count * 100)
 
 def get_top_items(consumptions, items, top_n=5, user_id: int=None):
     """
@@ -263,16 +294,18 @@ def get_day_distribution(timestamps: list[pd.Timestamp]) -> str:
 
     return counts
 
-def get_percentile(value: int, all_values: list[int]) -> float:
+def get_percentile(value: int, all_values: list[int]) -> int:
     """
-    returns the percentile of a value
+    returns the percentile of a value as a whole number, where lower is better
+
+    never below 1, so the top user reads as "top 1%" rather than "top 0%"
     """
     n_total = len(all_values)
     if n_total == 0:
-        return 0.0
+        return 1
     n_le = sum(1 for v in all_values if v <= value)
     percentile_rank = (n_le / n_total) * 100
-    return 100 - min(percentile_rank, 100.0)
+    return max(1, round(100 - percentile_rank))
 
 def get_weekly_consumptions(consumptions, user_id: int = None, week_freq: str = "W-MON", include_empty_weeks: bool = True, as_dicts: bool = False) -> list:
     """
@@ -282,8 +315,8 @@ def get_weekly_consumptions(consumptions, user_id: int = None, week_freq: str = 
         user_id: user id to filter consumptions by. If None, get for all users.
         consumptions: pandas DataFrame with at least columns ['user_id', 'time']
                       where 'time' is a datetime-like column
-        week_freq: pandas offset alias for week frequency. Default "W-MON"
-                   (weekly bins anchored to Mondays). Change to "W-SUN" etc. as needed.
+        week_freq: pandas offset alias for the day weeks start on. Default "W-MON"
+                   (Monday to Sunday). Change to "W-SUN" etc. as needed.
         include_empty_weeks: if True, fills in weeks with zero counts between
                              the first and last week for that user.
         as_dicts: if True, returns a list of dicts:
@@ -304,8 +337,10 @@ def get_weekly_consumptions(consumptions, user_id: int = None, week_freq: str = 
     # ensure 'time' is datetime
     user_c["time"] = pd.to_datetime(user_c["time"])
 
-    # group by weekly periods
-    weekly_counts = user_c.groupby(pd.Grouper(key="time", freq=week_freq)).size().sort_index()
+    # group by weekly periods, labelled by the day the week starts
+    weekly_counts = user_c.groupby(
+        pd.Grouper(key="time", freq=week_freq, label="left", closed="left")
+    ).size().sort_index()
 
     # optionally fill missing weeks between first and last
     if include_empty_weeks and not weekly_counts.empty:
@@ -322,9 +357,11 @@ def get_weekly_consumptions(consumptions, user_id: int = None, week_freq: str = 
         ]
     return [int(x) for x in weekly_counts.tolist()]
 
-def gen_user_recap(user_id: int, consumptions, items):
+def gen_user_recap(user_id: int, consumptions, previous_consumptions, items):
     """
     generate recap for a user id
+
+    previous_consumptions holds the year before's consumptions, for comparison
     """
     recap = {
         "user_id": user_id,
@@ -340,6 +377,12 @@ def gen_user_recap(user_id: int, consumptions, items):
 
     if recap["recap"]["consumptions"]["consumption_count"] == 0:
         return None
+
+    previous_count = get_user_consumption_count(user_id, previous_consumptions)
+    recap["recap"]["consumptions"]["previous_year_count"] = previous_count
+    recap["recap"]["consumptions"]["year_difference"] = get_year_difference(
+        recap["recap"]["consumptions"]["consumption_count"], previous_count
+    )
 
     # weekly consumption totals (list of dicts with week_start + consumptions)
     recap["recap"]["weekly_counts"] = get_weekly_consumptions(
@@ -359,13 +402,23 @@ def gen_user_recap(user_id: int, consumptions, items):
 
     return recap
 
-def gen_global_recap(consumptions, items, users):
+def gen_global_recap(consumptions, previous_consumptions, items, users, year: int):
     """
-    generate global recap
+    generate global recap for a year
+
+    items count is the number of items added that year
+
+    previous_consumptions holds the year before's consumptions, for comparison
     """
     recap = {
-        "consumptions": {"count": len(consumptions)},
-        "items": {"count": len(items), "top_items": []},
+        "consumptions": {
+            "count": len(consumptions),
+            "previous_year_count": len(previous_consumptions),
+            "year_difference": get_year_difference(
+                len(consumptions), len(previous_consumptions)
+            ),
+        },
+        "items": {"count": int((items["added"].dt.year == year).sum()), "top_items": []},
         "users": {"count": len(users)},
     }
 
@@ -384,11 +437,18 @@ def gen_global_recap(consumptions, items, users):
 def main():
     parser = argparse.ArgumentParser(description='Generate Boozer recaps.')
     parser.add_argument('--import-db', action='store_true', help='Import the generated recaps back into the database.')
+    parser.add_argument('--year', type=int, default=pd.Timestamp.now(tz=TIMEZONE).year, help='Year to generate recaps for (default: current year).')
     args = parser.parse_args()
 
     # Step 1: Export data from database
     items, users, consumptions = export_data()
     print(f"Loaded {len(items)} items, {len(users)} users and {len(consumptions)} consumptions")
+
+    previous_consumptions = filter_year(consumptions, args.year - 1)
+    consumptions = filter_year(consumptions, args.year)
+    if consumptions.empty:
+        sys.exit(f"No consumptions found for {args.year}")
+    print(f"Using {len(consumptions)} consumptions from {args.year}")
 
     # Step 2: Classify items with caching
     classified_items_cache = load_classified_items_cache()
@@ -400,7 +460,7 @@ def main():
 
     # Step 3: Generate recaps
     print("\nGenerating global recap")
-    global_recap = gen_global_recap(consumptions, items, users)
+    global_recap = gen_global_recap(consumptions, previous_consumptions, items, users, args.year)
     with open("global.json", "w") as f:
         json.dump(global_recap, f, indent=2)
     print("Exported global recap to global.json")
@@ -408,20 +468,31 @@ def main():
     print("\nGenerating user recaps")
     recaps = []
     consumption_counts = []
+    variety_counts = []
 
     # First pass
     for user_id in users["user_id"].tolist():
-        recap = gen_user_recap(user_id, consumptions=consumptions, items=items)
+        recap = gen_user_recap(
+            user_id,
+            consumptions=consumptions,
+            previous_consumptions=previous_consumptions,
+            items=items
+        )
         if recap:
             recaps.append(recap)
             consumption_counts.append(recap["recap"]["consumptions"]["consumption_count"])
+            variety_counts.append(recap["recap"]["consumptions"]["variety"])
 
-    # Second pass for percentile
+    # Second pass for percentiles
     for user_recap in recaps:
-        user_recap["recap"]["consumptions"]["percentile"] = round(get_percentile(
+        user_recap["recap"]["consumptions"]["percentile"] = get_percentile(
             user_recap["recap"]["consumptions"]["consumption_count"],
             consumption_counts
-        ))
+        )
+        user_recap["recap"]["consumptions"]["variety_percentile"] = get_percentile(
+            user_recap["recap"]["consumptions"]["variety"],
+            variety_counts
+        )
 
     print(f"Generated recaps for {len(recaps)} users")
     with open("recaps.json", "w") as f:
@@ -431,8 +502,8 @@ def main():
     # Step 4: Import recaps into database
     if args.import_db:
         print("\nImporting recaps to database...")
-        import_recaps_to_db(recaps)
-        import_global_recap_to_db(global_recap)
+        import_recaps_to_db(recaps, args.year)
+        import_global_recap_to_db(global_recap, args.year)
 
 
 if __name__ == "__main__":
