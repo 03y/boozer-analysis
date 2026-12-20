@@ -219,6 +219,16 @@ def get_user_consumption_count(user_id: int, consumptions) -> int:
     user_consumptions = consumptions[consumptions["user_id"] == user_id]
     return len(user_consumptions)
 
+def get_year_difference(count: int, previous_count: int) -> int | None:
+    """
+    return the percentage change in total consumptions from the previous year,
+    as a whole number (50 means 50% more, -50 means 50% fewer),
+    or None if there were none that year to compare with
+    """
+    if previous_count == 0:
+        return None
+    return round((count - previous_count) / previous_count * 100)
+
 def get_top_items(consumptions, items, top_n=5, user_id: int=None):
     """
     return top items
@@ -283,16 +293,18 @@ def get_day_distribution(timestamps: list[pd.Timestamp]) -> str:
 
     return counts
 
-def get_percentile(value: int, all_values: list[int]) -> float:
+def get_percentile(value: int, all_values: list[int]) -> int:
     """
-    returns the percentile of a value
+    returns the percentile of a value as a whole number, where lower is better
+
+    never below 1, so the top user reads as "top 1%" rather than "top 0%"
     """
     n_total = len(all_values)
     if n_total == 0:
-        return 0.0
+        return 1
     n_le = sum(1 for v in all_values if v <= value)
     percentile_rank = (n_le / n_total) * 100
-    return 100 - min(percentile_rank, 100.0)
+    return max(1, round(100 - percentile_rank))
 
 def get_weekly_consumptions(consumptions, user_id: int = None, week_freq: str = "W-MON", include_empty_weeks: bool = True, as_dicts: bool = False) -> list:
     """
@@ -344,9 +356,11 @@ def get_weekly_consumptions(consumptions, user_id: int = None, week_freq: str = 
         ]
     return [int(x) for x in weekly_counts.tolist()]
 
-def gen_user_recap(user_id: int, consumptions, items):
+def gen_user_recap(user_id: int, consumptions, previous_consumptions, items):
     """
     generate recap for a user id
+
+    previous_consumptions holds the year before's consumptions, for comparison
     """
     recap = {
         "user_id": user_id,
@@ -362,6 +376,12 @@ def gen_user_recap(user_id: int, consumptions, items):
 
     if recap["recap"]["consumptions"]["consumption_count"] == 0:
         return None
+
+    previous_count = get_user_consumption_count(user_id, previous_consumptions)
+    recap["recap"]["consumptions"]["previous_year_count"] = previous_count
+    recap["recap"]["consumptions"]["year_difference"] = get_year_difference(
+        recap["recap"]["consumptions"]["consumption_count"], previous_count
+    )
 
     # weekly consumption totals (list of dicts with week_start + consumptions)
     recap["recap"]["weekly_counts"] = get_weekly_consumptions(
@@ -413,6 +433,7 @@ def main():
     items, users, consumptions = export_data()
     print(f"Loaded {len(items)} items, {len(users)} users and {len(consumptions)} consumptions")
 
+    previous_consumptions = filter_year(consumptions, args.year - 1)
     consumptions = filter_year(consumptions, args.year)
     if consumptions.empty:
         sys.exit(f"No consumptions found for {args.year}")
@@ -436,20 +457,31 @@ def main():
     print("\nGenerating user recaps")
     recaps = []
     consumption_counts = []
+    variety_counts = []
 
     # First pass
     for user_id in users["user_id"].tolist():
-        recap = gen_user_recap(user_id, consumptions=consumptions, items=items)
+        recap = gen_user_recap(
+            user_id,
+            consumptions=consumptions,
+            previous_consumptions=previous_consumptions,
+            items=items
+        )
         if recap:
             recaps.append(recap)
             consumption_counts.append(recap["recap"]["consumptions"]["consumption_count"])
+            variety_counts.append(recap["recap"]["consumptions"]["variety"])
 
-    # Second pass for percentile
+    # Second pass for percentiles
     for user_recap in recaps:
-        user_recap["recap"]["consumptions"]["percentile"] = round(get_percentile(
+        user_recap["recap"]["consumptions"]["percentile"] = get_percentile(
             user_recap["recap"]["consumptions"]["consumption_count"],
             consumption_counts
-        ))
+        )
+        user_recap["recap"]["consumptions"]["variety_percentile"] = get_percentile(
+            user_recap["recap"]["consumptions"]["variety"],
+            variety_counts
+        )
 
     print(f"Generated recaps for {len(recaps)} users")
     with open("recaps.json", "w") as f:
