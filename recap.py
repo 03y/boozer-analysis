@@ -52,7 +52,7 @@ def export_data():
     conn.close()
     
     # Parse dates
-    tables['items']['added'] = pd.to_datetime(tables['items']['added'], unit="s")
+    tables['items']['added'] = to_local_time(tables['items']['added'])
     tables['users']['created'] = pd.to_datetime(tables['users']['created'], unit="s")
     tables['consumptions']['time'] = to_local_time(tables['consumptions']['time'])
 
@@ -125,8 +125,11 @@ def load_classified_items_cache():
 
 def save_classified_items_cache(cache_list):
     """Saves the classified items cache to a JSON file."""
-    with open(CLASSIFIED_ITEMS_CACHE, 'w') as f:
+    # Written to a temporary file first, so stopping mid-save can't corrupt the cache
+    temp_path = f"{CLASSIFIED_ITEMS_CACHE}.tmp"
+    with open(temp_path, 'w') as f:
         json.dump(cache_list, f, indent=2)
+    os.replace(temp_path, CLASSIFIED_ITEMS_CACHE)
 
 def get_cached_category(cache_dict, item_id):
     """Returns an item's cached category, or None if it still needs classifying."""
@@ -160,7 +163,6 @@ def classify_items(items_df, cache_list):
     }
 
     classified_items = []
-    newly_classified = False
     for _, item in items_df.iterrows():
         item_id = item['item_id']
         name = item['name']
@@ -181,26 +183,25 @@ def classify_items(items_df, cache_list):
                 response_json = response.json()
                 if "candidates" in response_json and len(response_json["candidates"]) > 0:
                     classification = response_json["candidates"][0]["content"]["parts"][0]["text"].strip()
+                    print(f"Classified {name} as {classification}")
                 else:
                     raise Exception(response_json)
                 if not classification:
                     raise ValueError("empty classification")
                 cache_dict[str(item_id)] = {'item_id': item_id, 'name': name, 'category': classification}
-                newly_classified = True
+                # Saved after every item, so progress is kept if the run is stopped
+                save_classified_items_cache(list(cache_dict.values()))
             except Exception as e:
                 # Not cached, so the item is retried on the next run
                 print(f"Error processing {name}: {e}", file=sys.stderr)
                 classification = "uncategorised"
-            time.sleep(1) # Respect API rate limits
+            time.sleep(4) # Respect API rate limits
 
         classified_items.append({
             'item_id': item_id,
             'name': name,
             'category': classification
         })
-
-    if newly_classified:
-        save_classified_items_cache(list(cache_dict.values()))
 
     return pd.DataFrame(classified_items)
 
@@ -401,13 +402,23 @@ def gen_user_recap(user_id: int, consumptions, previous_consumptions, items):
 
     return recap
 
-def gen_global_recap(consumptions, items, users):
+def gen_global_recap(consumptions, previous_consumptions, items, users, year: int):
     """
-    generate global recap
+    generate global recap for a year
+
+    items count is the number of items added that year
+
+    previous_consumptions holds the year before's consumptions, for comparison
     """
     recap = {
-        "consumptions": {"count": len(consumptions)},
-        "items": {"count": len(items), "top_items": []},
+        "consumptions": {
+            "count": len(consumptions),
+            "previous_year_count": len(previous_consumptions),
+            "year_difference": get_year_difference(
+                len(consumptions), len(previous_consumptions)
+            ),
+        },
+        "items": {"count": int((items["added"].dt.year == year).sum()), "top_items": []},
         "users": {"count": len(users)},
     }
 
@@ -449,7 +460,7 @@ def main():
 
     # Step 3: Generate recaps
     print("\nGenerating global recap")
-    global_recap = gen_global_recap(consumptions, items, users)
+    global_recap = gen_global_recap(consumptions, previous_consumptions, items, users, args.year)
     with open("global.json", "w") as f:
         json.dump(global_recap, f, indent=2)
     print("Exported global recap to global.json")
