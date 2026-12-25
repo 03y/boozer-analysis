@@ -59,12 +59,15 @@ def export_data():
     return tables['items'], tables['users'], tables['consumptions']
 
 def import_recaps_to_db(recaps, year: int):
-    """Imports the generated recaps into the users.recap_<year> column."""
+    """Imports the generated recaps into the users.recap_<year> column, creating it if needed."""
     if not DATABASE_URL:
         raise ValueError("DATABASE_URL environment variable is not set")
 
     conn = psycopg2.connect(DATABASE_URL)
     cur = conn.cursor()
+
+    column = sql.Identifier(f"recap_{year}")
+    cur.execute(sql.SQL("ALTER TABLE users ADD COLUMN IF NOT EXISTS {} JSONB").format(column))
 
     for item in recaps:
         user_id = item['user_id']
@@ -72,9 +75,7 @@ def import_recaps_to_db(recaps, year: int):
         
         print(f'Updating user {user_id}... ', end='')
         
-        query = sql.SQL("UPDATE users SET {} = %s WHERE user_id = %s").format(
-            sql.Identifier(f"recap_{year}")
-        )
+        query = sql.SQL("UPDATE users SET {} = %s WHERE user_id = %s").format(column)
         cur.execute(query, (recap_data, user_id))
         
         print('Done!')
