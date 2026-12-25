@@ -9,14 +9,26 @@ import time
 import sys
 import requests
 import argparse
+import math
+import anthropic
 
 # Load environment variables from .env file
 load_dotenv()
 
 # --- Configuration ---
 DATABASE_URL = os.environ.get('DATABASE_URL')
-API_KEY = os.environ.get('GEMINI_API_KEY')
+GEMINI_API_KEY = os.environ.get('GEMINI_API_KEY')
 GEMINI_MODEL = os.environ.get('GEMINI_MODEL', 'gemini-3.5-flash-lite')
+CLAUDE_MODEL = os.environ.get('CLAUDE_MODEL', 'claude-opus-5-6')
+# Default minimum seconds between the start of one classification request and the next.
+REQUEST_DELAYS = {
+    # 15 requests a minute. Google only shows a project's actual limit in AI Studio,
+    # so this is a cautious value for the free tier.
+    'gemini': 4.0,
+    # Limits start in the thousands of requests a minute, far more than one-at-a-time
+    # requests can reach, and the SDK backs off and retries if it is rate limited.
+    'claude': 0.0,
+}
 CLASSIFIED_ITEMS_CACHE = 'items_classified.json'
 # Timestamps are stored as UTC. Days, weeks and years are worked out in local time.
 TIMEZONE = 'Europe/London'
@@ -59,12 +71,15 @@ def export_data():
     return tables['items'], tables['users'], tables['consumptions']
 
 def import_recaps_to_db(recaps, year: int):
-    """Imports the generated recaps into the users.recap_<year> column."""
+    """Imports the generated recaps into the users.recap_<year> column, creating it if needed."""
     if not DATABASE_URL:
         raise ValueError("DATABASE_URL environment variable is not set")
 
     conn = psycopg2.connect(DATABASE_URL)
     cur = conn.cursor()
+
+    column = sql.Identifier(f"recap_{year}")
+    cur.execute(sql.SQL("ALTER TABLE users ADD COLUMN IF NOT EXISTS {} JSONB").format(column))
 
     for item in recaps:
         user_id = item['user_id']
@@ -72,9 +87,7 @@ def import_recaps_to_db(recaps, year: int):
         
         print(f'Updating user {user_id}... ', end='')
         
-        query = sql.SQL("UPDATE users SET {} = %s WHERE user_id = %s").format(
-            sql.Identifier(f"recap_{year}")
-        )
+        query = sql.SQL("UPDATE users SET {} = %s WHERE user_id = %s").format(column)
         cur.execute(query, (recap_data, user_id))
         
         print('Done!')
@@ -137,57 +150,91 @@ def get_cached_category(cache_dict, item_id):
     category = entry.get('category') or entry.get('classification')
     return None if category == 'error' else category
 
-def classify_items(items_df, cache_list):
-    """Classifies items using a generative AI model, with caching."""
-    cache_dict = {str(item['item_id']): item for item in cache_list}
+def get_classification_prompt(name):
+    """Returns the prompt asking a model to classify a drink."""
+    return f"Classify the type of drink this item fits into. Examples of type are [Lager, Pilsner, Stout, Weissbeir, Amber Ale, Cider, Red Wine]. You MUST only respond with your classification and no other words. The text must be capatilsed at the start 'Lager', not 'lager'. Item name: {name}"
 
-    if not API_KEY:
-        print("GEMINI_API_KEY environment variable is not set. Using cache and marking new items as 'uncategorised'.")
-        classified_items = []
-        for _, item in items_df.iterrows():
-            item_id = item['item_id']
-            name = item['name']
-            classification = get_cached_category(cache_dict, item_id) or 'uncategorised'
-
-            classified_items.append({
-                'item_id': item_id,
-                'name': name,
-                'category': classification
-            })
-        return pd.DataFrame(classified_items)
+def create_gemini_classifier():
+    """Returns a function that classifies a drink name with Gemini, or None if there is no API key."""
+    if not GEMINI_API_KEY:
+        return None
 
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
     headers = {
         "Content-Type": "application/json",
-        "x-goog-api-key": API_KEY
+        "x-goog-api-key": GEMINI_API_KEY
     }
 
+    def classify(name):
+        data = {"contents": [{"parts": [{"text": get_classification_prompt(name)}]}]}
+        response = requests.post(url, headers=headers, json=data, timeout=30)
+        response.raise_for_status()
+        response_json = response.json()
+        if not response_json.get("candidates"):
+            raise ValueError(response_json)
+        return response_json["candidates"][0]["content"]["parts"][0]["text"].strip()
+
+    return classify
+
+def create_claude_classifier():
+    """Returns a function that classifies a drink name with Claude, or None if there are no credentials."""
+    client = anthropic.Anthropic(timeout=30)
+    # Credentials can also come from an `ant auth login` profile, so check what the SDK found
+    if not (client.api_key or client.auth_token or client.credentials):
+        return None
+
+    def classify(name):
+        response = client.messages.create(
+            model=CLAUDE_MODEL,
+            max_tokens=2048, # Includes thinking, not just the short answer
+            output_config={"effort": "low"},
+            messages=[{"role": "user", "content": get_classification_prompt(name)}]
+        )
+        if response.stop_reason != "end_turn":
+            raise ValueError(f"no usable answer (stop reason: {response.stop_reason})")
+        return "".join(block.text for block in response.content if block.type == "text").strip()
+
+    return classify
+
+CLASSIFIERS = {
+    'gemini': create_gemini_classifier,
+    'claude': create_claude_classifier,
+}
+
+def classify_items(items_df, cache_list, provider='gemini', request_delay=None):
+    """
+    Classifies items using a generative AI model, with caching.
+    request_delay is the minimum seconds between requests (default: the provider's own).
+    """
+    cache_dict = {str(item['item_id']): item for item in cache_list}
+    if request_delay is None:
+        request_delay = REQUEST_DELAYS[provider]
+
+    classify = CLASSIFIERS[provider]()
+    if classify is None:
+        print(f"No {provider.capitalize()} API credentials found. Using cache and marking new items as 'uncategorised'.")
+
     classified_items = []
+    last_request = None
     for _, item in items_df.iterrows():
         item_id = item['item_id']
         name = item['name']
-        
+
         classification = get_cached_category(cache_dict, item_id)
-        if classification is None:
+        if classification is None and classify is None:
+            classification = 'uncategorised'
+        elif classification is None:
+            # Respect API rate limits. Time already spent on the last request counts towards the delay.
+            if last_request is not None:
+                time.sleep(max(0, last_request + request_delay - time.monotonic()))
+            last_request = time.monotonic()
+
             print(f"Classifying '{name}'...")
-            data = {
-                "contents": [{
-                    "parts": [{
-                        "text": f"Classify the type of drink this item fits into. Examples of type are [Lager, Pilsner, Stout, Weissbeir, Amber Ale, Cider, Red Wine]. You MUST only respond with your classification and no other words. The text must be capatilsed at the start 'Lager', not 'lager'. Item name: {name}"
-                    }]
-                }]
-            }
             try:
-                response = requests.post(url, headers=headers, json=data, timeout=30)
-                response.raise_for_status()
-                response_json = response.json()
-                if "candidates" in response_json and len(response_json["candidates"]) > 0:
-                    classification = response_json["candidates"][0]["content"]["parts"][0]["text"].strip()
-                    print(f"Classified {name} as {classification}")
-                else:
-                    raise Exception(response_json)
+                classification = classify(name)
                 if not classification:
                     raise ValueError("empty classification")
+                print(f"Classified {name} as {classification}")
                 cache_dict[str(item_id)] = {'item_id': item_id, 'name': name, 'category': classification}
                 # Saved after every item, so progress is kept if the run is stopped
                 save_classified_items_cache(list(cache_dict.values()))
@@ -195,7 +242,6 @@ def classify_items(items_df, cache_list):
                 # Not cached, so the item is retried on the next run
                 print(f"Error processing {name}: {e}", file=sys.stderr)
                 classification = "uncategorised"
-            time.sleep(4) # Respect API rate limits
 
         classified_items.append({
             'item_id': item_id,
@@ -434,10 +480,20 @@ def gen_global_recap(consumptions, previous_consumptions, items, users, year: in
 
 # --- Main Execution ---
 
+def parse_delay(value):
+    """Parses a command line delay in seconds, which can't be negative."""
+    delay = float(value)
+    if not math.isfinite(delay) or delay < 0:
+        raise argparse.ArgumentTypeError("must be 0 or more seconds")
+    return delay
+
 def main():
     parser = argparse.ArgumentParser(description='Generate Boozer recaps.')
     parser.add_argument('--import-db', action='store_true', help='Import the generated recaps back into the database.')
     parser.add_argument('--year', type=int, default=pd.Timestamp.now(tz=TIMEZONE).year, help='Year to generate recaps for (default: current year).')
+    parser.add_argument('--provider', choices=list(CLASSIFIERS), default='gemini', help='AI provider used to classify new drinks (default: gemini).')
+    parser.add_argument('--request-delay', type=parse_delay, metavar='SECONDS', help='Minimum seconds between classification requests (default: '
+        + ', '.join(f'{delay:g} for {provider}' for provider, delay in REQUEST_DELAYS.items()) + ').')
     args = parser.parse_args()
 
     # Step 1: Export data from database
@@ -452,7 +508,7 @@ def main():
 
     # Step 2: Classify items with caching
     classified_items_cache = load_classified_items_cache()
-    classified_items_df = classify_items(items, classified_items_cache)
+    classified_items_df = classify_items(items, classified_items_cache, args.provider, args.request_delay)
     
     # Merge classified categories into items dataframe
     items = pd.merge(items, classified_items_df[['item_id', 'category']], on='item_id', how='left')
